@@ -1,11 +1,13 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using SlayTheDivergence.Resync;
+using SlayTheDivergence.Telemetry;
 using SlayTheDivergence.Ui;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer;
@@ -102,24 +104,30 @@ public static class OnReceivedStateDivergenceMessagePatch
 
             // A resync already applied makes every checkpoint taken before it stale: their snapshots still carry the
             // drift, so merging them would subtract it a second time, and each echo would cost the client a strike.
-            if (netService.Type == NetGameType.Client && id < ResyncFence.Of(__instance))
+            if (netService.Type == NetGameType.Client && !ResyncFence.TryHandle(__instance, id))
             {
-                MainFile.Logger.Info($"Ignoring divergence #{id}: it predates the resync applied before checksum #{ResyncFence.Of(__instance)}");
+                MainFile.Logger.Info($"Ignoring divergence #{id}: it is duplicated, out of order, or predates the resync applied before checksum #{ResyncFence.Of(__instance)}");
                 return false;
             }
 
             bool kick = false;
             int strikes = 0;
+            if (netService.Type == NetGameType.Host && !DivergenceStrikes.TryRecord(senderId, id, out strikes))
+            {
+                MainFile.Logger.Info($"Ignoring old or duplicate divergence echo #{id} from {senderId}");
+                return false;
+            }
             committed = true;
             if (netService.Type == NetGameType.Host)
             {
-                strikes = DivergenceStrikes.Record(senderId);
                 kick = strikes > Settings.MaxConsecutiveStrikes;
                 MainFile.Logger.Warn(kick
                     ? $"Client {senderId} diverged {strikes} times in a row without a matching checksum; giving up and disconnecting it (vanilla behaviour)"
                     : $"Client {senderId} diverged at checksum {id} (strike {strikes}/{Settings.MaxConsecutiveStrikes}); keeping it connected, it will resync from our state");
             }
 
+            long diagnosticsStarted = Stopwatch.GetTimestamp();
+            double diagnosticsMilliseconds;
             VanillaHandlingInProgress = kick;
             try
             {
@@ -143,10 +151,12 @@ public static class OnReceivedStateDivergenceMessagePatch
             finally
             {
                 VanillaHandlingInProgress = false;
+                diagnosticsMilliseconds = Stopwatch.GetElapsedTime(diagnosticsStarted).TotalMilliseconds;
             }
 
             if (netService.Type == NetGameType.Host)
             {
+                ResyncTelemetry.HostDivergence(senderId, id, strikes, kick, diagnosticsMilliseconds);
                 if (kick)
                 {
                     (netService as NetHostGameService)?.DisconnectClient(senderId, NetError.StateDivergence);
@@ -176,8 +186,10 @@ public static class OnReceivedStateDivergenceMessagePatch
                 return false;
             }
 
+            long applyStarted = Stopwatch.GetTimestamp();
             var result = HostStateApplier.Apply(runState, message.senderCombatState, baseState, id,
-                CardIdLayouts.TakeFromHost(id), CardIdLayouts.GetLocal(id));
+                CardIdLayouts.TakeFromHost(id), CardIdLayouts.GetLocal(id), checkpointAdvanced: __instance.NextId > id + 1);
+            double applyMilliseconds = Stopwatch.GetElapsedTime(applyStarted).TotalMilliseconds;
             if (result.FixedCount > 0)
             {
                 ResyncFence.Set(__instance, __instance.NextId);
@@ -186,6 +198,7 @@ public static class OnReceivedStateDivergenceMessagePatch
             Testing.DivergenceConsoleCmd.LastResult = result;
 #endif
             MainFile.Logger.Info(result.ToLogString());
+            ResyncTelemetry.RepairAttempt(id, __instance.NextId, result, applyMilliseconds, diagnosticsMilliseconds);
             ResyncNotices.Resynced(result, netService);
             return false;
         }
@@ -255,8 +268,9 @@ public static class CompareChecksumsPatch
         try
         {
             var local = (NetChecksumData)TrackedDataField.GetValue(localChecksum)!;
-            if (local.id == remoteChecksum.id && local.checksum == remoteChecksum.checksum && DivergenceStrikes.Reset(remoteId))
+            if (local.id == remoteChecksum.id && local.checksum == remoteChecksum.checksum && DivergenceStrikes.Reset(remoteId, remoteChecksum.id))
             {
+                ResyncTelemetry.HostRecovered(remoteId, remoteChecksum.id);
                 ResyncNotices.Recovered(remoteId, NetServiceField?.GetValue(__instance) as INetGameService);
             }
         }
@@ -302,49 +316,61 @@ public static class RunManagerStateDivergedPatch
     }
 }
 
-/// <summary>Per-client counter of divergences without a matching checksum in between. Host only.</summary>
+/// <summary>Per-client divergences, ordered by checkpoint ID so late messages cannot change a newer incident.</summary>
 public static class DivergenceStrikes
 {
-    private static readonly Dictionary<ulong, int> Strikes = new();
+    private static readonly Dictionary<ulong, RecoverySequence> Sequences = new();
 
-    public static int Record(ulong clientId)
+    private static RecoverySequence Of(ulong clientId)
     {
-        Strikes.TryGetValue(clientId, out int n);
-        n++;
-        Strikes[clientId] = n;
-        return n;
+        if (!Sequences.TryGetValue(clientId, out var sequence))
+        {
+            sequence = new RecoverySequence();
+            Sequences.Add(clientId, sequence);
+        }
+        return sequence;
     }
 
-    /// <summary>A new run starts every client from zero; strikes from the last run say nothing about this one.</summary>
-    public static void Clear() => Strikes.Clear();
+    public static bool TryRecord(ulong clientId, uint checksumId, out int strikes)
+    {
+        var sequence = Of(clientId);
+        bool recorded = sequence.TryDiverge(checksumId);
+        strikes = sequence.Strikes;
+        return recorded;
+    }
+
+    /// <summary>A new run starts every client from zero, including the message-order history.</summary>
+    public static void Clear() => Sequences.Clear();
 
     /// <summary>The client was kicked; if it rejoins, it starts from zero.</summary>
-    public static void Forget(ulong clientId) => Strikes.Remove(clientId);
+    public static void Forget(ulong clientId) => Sequences.Remove(clientId);
 
-    public static string Describe() => Strikes.Count == 0 ? "none" : string.Join(", ", Strikes.Select(kv => $"{kv.Key}: {kv.Value}"));
-
-    /// <returns>Whether the client had strikes, so this match ends a divergence.</returns>
-    public static bool Reset(ulong clientId)
+    public static string Describe()
     {
-        if (!Strikes.Remove(clientId))
-        {
-            return false;
-        }
-        MainFile.Logger.Info($"Client {clientId} produced a matching checksum again; divergence strikes reset");
+        var active = Sequences.Where(kv => kv.Value.Strikes > 0).Select(kv => $"{kv.Key}: {kv.Value.Strikes}").ToList();
+        return active.Count == 0 ? "none" : string.Join(", ", active);
+    }
+
+    /// <returns>Whether this match is newer than the divergence and ends its incident.</returns>
+    public static bool Reset(ulong clientId, uint checksumId)
+    {
+        if (!Of(clientId).Match(checksumId)) return false;
+        MainFile.Logger.Info($"Client {clientId} produced a newer matching checksum again; divergence strikes reset");
         return true;
     }
 }
 
 /// <summary>
-/// Client only: the first checksum ID generated after the last resync that changed anything. Divergence messages for
-/// earlier IDs describe the state before that resync. Kept per <see cref="ChecksumTracker"/>, because every run gets a
-/// new tracker whose IDs start at 0 again.
+/// Client-side duplicate suppression and the first checkpoint ID generated after the last resync that changed state.
+/// Kept per tracker because every run gets a new tracker whose IDs start at 0 again.
 /// </summary>
 public static class ResyncFence
 {
-    private static readonly ConditionalWeakTable<ChecksumTracker, StrongBox<uint>> Fences = new();
+    private static readonly ConditionalWeakTable<ChecksumTracker, RepairSequence> Sequences = new();
 
-    public static uint Of(ChecksumTracker tracker) => Fences.TryGetValue(tracker, out var box) ? box.Value : 0;
+    public static uint Of(ChecksumTracker tracker) => Sequences.GetValue(tracker, static _ => new RepairSequence()).Fence;
 
-    public static void Set(ChecksumTracker tracker, uint nextId) => Fences.AddOrUpdate(tracker, new StrongBox<uint>(nextId));
+    public static bool TryHandle(ChecksumTracker tracker, uint checksumId) => Sequences.GetValue(tracker, static _ => new RepairSequence()).TryHandle(checksumId);
+
+    public static void Set(ChecksumTracker tracker, uint nextId) => Sequences.GetValue(tracker, static _ => new RepairSequence()).AppliedBefore(nextId);
 }

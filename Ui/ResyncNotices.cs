@@ -31,10 +31,10 @@ public static class ResyncNotices
         var details = visible.Concat(unfixed).ToList();
         if (result.FailedCount > 0) details.Add($"{result.FailedCount} failed, see godot.log");
 
-        string subtitle = visible.Count > 0 ? "Your game drifted; the host's values are back"
+        string subtitle = visible.Count > 0 ? "Applied repairs; later checkpoints will check for sync"
             : result.FixedCount > 0 ? "Fixed bookkeeping you can't see (card and choice IDs)"
             : "Some differences can't be repaired";
-        Notify(NoticeKind.Resynced, "Resynced with the host", subtitle, details, peer: null, key: "client");
+        Notify(NoticeKind.Resynced, "Host-state repair", subtitle, details, peer: null, key: "client");
     }
 
     public static void Repairing(ulong peer, int strikes, INetGameService? net, IReadOnlyList<(string What, string Detail)>? drift = null)
@@ -45,7 +45,7 @@ public static class ResyncNotices
         {
             Notify(NoticeKind.Warning, $"{name} keeps drifting",
                 $"Out of sync {strikes} times in a row. Disconnected after {Settings.MaxConsecutiveStrikes + 1}.",
-                details.Append("Another mod is probably making the games drift.").ToList(), peer, $"host:{peer}");
+                details.Append("Differences keep returning after repair attempts.").ToList(), peer, $"host:{peer}");
             return;
         }
         Notify(NoticeKind.Repairing, $"{name} drifted out of sync", "Repairing their game from yours. Keep playing.",
@@ -57,7 +57,7 @@ public static class ResyncNotices
         string name = NameOf(peer, net);
         ResyncHistory.Resolve(peer, "disconnected");
         Notify(NoticeKind.Kicked, $"{name} was disconnected", $"Out of sync {strikes} times in a row.",
-            new[] { "Another mod is probably making the games drift. Send both players' godot.log." }, peer, $"host:{peer}");
+            new[] { "The repairs did not restore sync. Send both players' godot.log." }, peer, $"host:{peer}");
     }
 
     public static void Recovered(ulong peer, INetGameService? net)

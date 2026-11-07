@@ -19,6 +19,7 @@ public partial class MainFile : Node
         try
         {
             harmony.PatchAll(typeof(MainFile).Assembly);
+            Telemetry.ResyncTelemetry.Initialize();
             Logger.Info($"{ModId} initialized: divergent clients are resynced from the host instead of disconnected " +
                         $"(max {Settings.MaxConsecutiveStrikes} consecutive unhealed divergences before falling back to a kick)");
         }

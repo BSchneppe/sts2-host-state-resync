@@ -33,6 +33,19 @@ Built against game `v0.111.0` (`41cef1ea`).
   a lost orb, orbs evoked differently after a reorder, and an enemy removed on the host all healed, and
   an uninvolved third player saw nothing. Not yet run in a real Steam session or with other mods.
   Removing the last enemy (ending the combat) has only been run by the self-test.
+- 2026-11-07, v0.3.1: in-game singleplayer self-tests passed 18 scenarios (choice IDs and
+  enemy removal skipped for missing preconditions); separate two-enemy tests passed both
+  `dropenemy` and `dropallenemies`. Real three-player local ENet checks recovered client energy,
+  a missing card and a missing orb. The client then evoked the recreated orb, all peers advanced
+  to round 2 with matching battle state, and the host's divergence strikes cleared. Combined HP,
+  gold, run/player RNG, pile-order and swapped-card-ID drift also healed, followed by successful
+  client card play and a matching checksum. Removing an enemy on the host healed both clients;
+  another card play left all three peers in agreement with no strikes. These local checks do
+  not simulate WAN latency or packet reordering.
+- 2026-11-07, v0.3.2: configured optional PostHog summaries for the Workshop build. A live
+  in-game check with RitsuLib 0.6.10 registered the bridge, blocked capture with denied or
+  revoked consent, and delivered a labelled test event after consent was granted. The proxy
+  also accepted a separate labelled endpoint check. RitsuLib and explicit consent remain required.
 
 ## How vanilla detects and handles a desync
 
@@ -75,15 +88,16 @@ Harmony patches, in `Patches/`:
 
 - `ChecksumTracker.OnReceivedStateDivergenceMessage` is replaced.
   - Host: counts a strike for the client and still logs, but does **not** disconnect unless the
-    client diverged more than `Settings.MaxConsecutiveStrikes` (6) times without a matching
-    checksum in between.
-  - Client: ignores messages for checkpoints taken before its last resync (their snapshots still
-    carry the drift that resync repaired), skips messages whose own snapshot has fallen out of the
+    client diverged more than `Settings.MaxConsecutiveStrikes` (6) times without a newer
+    matching checksum in between. Duplicate and out-of-order echoes do not add strikes, and an
+    older matching checksum cannot clear a newer divergence.
+  - Client: ignores duplicate and out-of-order messages, and checkpoints taken before its last
+    resync (their snapshots still carry the drift that resync repaired), skips messages whose own snapshot has fallen out of the
     tracker's 20-entry history, and otherwise runs the vanilla logging and then
     `HostStateApplier.Apply` with the host's snapshot.
 - `ChecksumTracker.CompareChecksums`: a prefix sends the client the host's card-ID layout for a
   mismatching checkpoint, ahead of the vanilla `StateDivergenceMessage`; a postfix resets the
-  client's strikes on a matching checksum.
+  client's strikes on a newer matching checksum.
 - `RunManager.StateDiverged` is skipped (no modal popup on the host, no "abandoning run" on the
   client), except when the host has decided to kick after all. The client still writes the replay.
 - The `ChecksumTracker` constructor records every peer's card-ID layout at every checkpoint,
@@ -97,11 +111,14 @@ again and the game handles divergences as in vanilla.
 time it arrives the client may have run more lockstep actions, so it is a three-way merge against
 the client's own snapshot at N:
 
-- **Counters** (gold, max potions, energy, stars, HP, max HP, block, power amounts): left alone if
+- **Counters** (gold, max potions, energy, stars, block, power amounts): left alone if
   they matched the host at N; set to the host's value if unchanged since N; otherwise
   `host + (now - base)`. Once a player's turn or phase moved on since N, the fields turn setup can
   reset outright (energy, stars, block, power amounts) wait for the next checkpoint instead, unless
   they already equal the host's value: a reset can even land on the old value and look untouched.
+- **HP and max HP**: repaired from a fresh snapshot only while the local value is unchanged.
+  A changed value, later local checkpoint, or turn transition defers health repair. Capped healing
+  and damage lose information, so their observed delta cannot safely be added to an old host value.
 - **RNG streams and sync markers** (choice ids, reward ids): left alone if they matched at N;
   otherwise loaded from the host and advanced by the local draws since N (each draw is exactly one
   generator step).
@@ -162,7 +179,7 @@ repairable.
 |---|---|---|
 | run RNG, player RNG (state + counter) | yes | `Rng.LoadFromSerializable`, then replay the local draws; skipped if the stream was reset since N |
 | player energy, stars, gold, max potions | yes | public setters, `AddToMaxPotionCount` |
-| creature HP / max HP / block | yes | private setters via Harmony `PropertySetter` |
+| creature HP / max HP / block | yes, gated | private setters via Harmony `PropertySetter`; health waits for a fresh checkpoint after observable local progress |
 | creature power amounts | yes | `PowerModel.SetAmount`; duplicate (instanced) powers matched one by one |
 | creature power set | yes, gated | `ApplyInternal` / `RemoveInternal`, then reordered to the host's order; a power the host has at amount 0 cannot be added |
 | potions | yes, gated | `AddPotionInternal` / `DiscardPotionInternal`, reordered within the occupied slots |
@@ -185,6 +202,11 @@ repairable.
 
 - Whatever is not fixable above keeps diverging at every checkpoint, so the host kicks the client
   after 7 strikes: the vanilla outcome, only later.
+- Health repair may wait for a fresher checkpoint rather than risk introducing another divergence.
+  Other numeric fields still use delta merging. Correcting RNG state cannot undo outcomes already
+  produced from the wrong stream. Coordinated rollback/replay is not implemented.
+  An HP change returning exactly to baseline during an unfinished action, before another checkpoint
+  or turn transition, is also indistinguishable from unchanged HP in these snapshots.
 - State that other mods keep per card or orb instance, outside `NetFullCombatState`, cannot be
   carried over when a card is created.
 - An HP repair can set a creature to 0 HP without the game's death handling.
@@ -203,6 +225,19 @@ repairable.
 - The snapshot does not say which potion slots the host's potions sit in, so potions are only
   reordered within the client's occupied slots.
 - Replays written after a resync do not reproduce, since the resync is not a recorded action.
+
+## Optional telemetry
+
+The mod can use a compatible, separately installed RitsuLib for diagnostics. RitsuLib is not a
+required dependency. Telemetry is inactive in an ordinary build; a project capture token must be
+supplied, and the player must grant the RitsuLib `resync_diagnostics`
+consent request before events are queued.
+
+Summaries use RitsuLib's PostHog adapter through `https://slay-divergence.schn3pp3.de`, the
+PostHog-managed proxy. No custom Worker or object-storage backend is required. This integration
+does not upload logs, gameplay snapshots or ZIP bundles; RitsuLib's local reports remain available
+for manual sharing. See [`Telemetry/README.md`](Telemetry/README.md) for token configuration,
+consent and verification instructions.
 
 ## Installation
 
@@ -257,7 +292,19 @@ dotnet run --project tools/PatchAudit -- . "<game data dir>/sts2.dll"
 
 ## Testing
 
-Both layers are driven from the in-game dev console (the key left of 1; debug commands are enabled
+The standalone recovery regressions exercise the production scalar merge and checkpoint ordering
+code without starting the game:
+
+```bash
+dotnet run --project tools/ResyncTests
+```
+
+These cover capped HP changes, delayed snapshots, duplicate reports, stale matches, recovery and
+new-run isolation. They do not replace multiplayer verification of subsequent draws, card plays,
+turn transitions or interactions with other mods. CI runs these checks in addition to building
+the mod and auditing its Harmony targets.
+
+The in-game checks are driven from the dev console (the key left of 1; debug commands are enabled
 whenever the game runs modded). The command is `Testing/DivergenceConsoleCmd.cs`, and its subcommands and
 drift kinds tab-complete. **Debug builds only** (`#if DEBUG`): Release builds ship without `divergence`.
 
@@ -274,7 +321,8 @@ a vanished orb (`loseorb`). Two scenarios change the host snapshot instead: `dro
 only we still have; needs two living enemies) and `dropallenemies` (every enemy; the combat ends, so
 it only runs when named). `removeenemy` is co-op only. A kind whose precondition is missing (an
 empty draw pile, no free potion slot) reports SKIP. The full run adds `energy-delta`, a lockstep
-action after the checkpoint that the merge has to keep. `divergence selftest <kind>` runs one;
+action after the checkpoint that the merge has to keep. `hp-capped` checks delayed capped healing,
+a fresh checkpoint and subsequent damage. `divergence selftest <kind>` runs one;
 failures print a line diff of the two state dumps and of the two ID layouts.
 
 **Real second player: `divergence desync <kind>`.** Drifts only the peer that runs it (the command is not
@@ -285,9 +333,9 @@ has to remove one. `divergence status` prints strike counts and the last resync 
 `divergence demo <notice>` shows a notice with made-up content, and `divergence history [open|close]`
 prints and opens the history. `tools/localmp.sh` starts one host and N clients of the installed game on
 this machine over ENet on `127.0.0.1:33771`, using the game's `--fastmp=host_standard` /
-`--fastmp=join --clientId=1001` developer shortcut. Steam has to be running; the script passes the
-game its app ID so it starts outside Steam, and `--fastmp` saves under `default/<id>/`, apart from
-your Steam profiles. With the STS2_MCP mod installed, every window gets its own port (15526, 15527,
+`--fastmp=join --clientId=1001` developer shortcut. The script sets `--force-steam=off` so tests
+use the local `default/<id>/` profiles and cannot write to Steam Cloud or your Steam profiles.
+With the STS2_MCP mod installed, every window gets its own port (15526, 15527,
 ...). It looks for the macOS install by default; set `STS2_APP` elsewhere.
 
 ## License

@@ -13,10 +13,18 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
+      - name: Recovery regression tests
+        run: dotnet run --project tools/ResyncTests -c Release
+      - name: Optional telemetry contract tests
+        run: dotnet run --project tools/TelemetryTests -c Release
       - name: Restore dependencies
         run: dotnet restore -p:RefAssembliesVersion=${{ env.BUILD_REF_ASSEMBLIES }}
       - name: Build
-        run: dotnet build -c Release --no-restore -p:RefAssembliesVersion=${{ env.BUILD_REF_ASSEMBLIES }}
+        env:
+          PostHogProjectToken: ${{ secrets.POSTHOG_PROJECT_TOKEN }}
+        run: |
+          [ -n "$PostHogProjectToken" ] || { echo "Configure the POSTHOG_PROJECT_TOKEN Actions secret before publishing." >&2; exit 1; }
+          dotnet build -c Release --no-restore -p:RefAssembliesVersion=${{ env.BUILD_REF_ASSEMBLIES }}
 
       # Refuse to ship a build whose patch targets have gone stale.
       - name: Audit Harmony patch targets

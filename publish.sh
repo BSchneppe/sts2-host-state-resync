@@ -75,7 +75,9 @@ CREATING=false
 
 # ── 1. Build (Release, against the pinned reference assemblies) ─────────
 echo ">> Building SlayTheDivergence (Release)..."
-"$DOTNET" build -c Release "$REPO/SlayTheDivergence.csproj"
+"$DOTNET" build -c Release "$REPO/SlayTheDivergence.csproj" \
+  -p:STS2GameDir="$REPO/build/reference-only" \
+  -p:STS2ModsDir="$REPO/build/no-mod-install"
 
 # Godot.NET.Sdk emits to .godot/mono/temp/bin/<Config>/, not the default bin/ path.
 DLL=""

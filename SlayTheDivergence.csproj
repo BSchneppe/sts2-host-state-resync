@@ -7,6 +7,8 @@
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <LangVersion>latest</LangVersion>
+    <PostHogHost Condition="'$(PostHogHost)' == ''">https://slay-divergence.schn3pp3.de</PostHogHost>
+    <PostHogProjectToken Condition="'$(PostHogProjectToken)' == '' And '$(PostHogProjectTokenFile)' != ''">$([System.IO.File]::ReadAllText('$(PostHogProjectTokenFile)').Trim())</PostHogProjectToken>
     <!-- Game version the reference assemblies stand in for when no game is installed (CI). The mod patches
          private internals, so this is the version it was written against, not a compatibility range. -->
     <RefAssembliesVersion Condition="'$(RefAssembliesVersion)' == ''">0.111.0-beta-41cef1ea</RefAssembliesVersion>
@@ -25,6 +27,16 @@
     <PackageReference Include="BSchneppe.Sts2.ReferenceAssemblies" Version="$(RefAssembliesVersion)"
                       Condition="!Exists('$(STS2GameDir)/sts2.dll')"
                       PrivateAssets="All" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="SlayTheDivergence.json" LogicalName="SlayTheDivergence.ModManifest.json" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(PostHogProjectToken)' != ''">
+    <AssemblyMetadata Include="SlayTheDivergence.PostHogHost" Value="$(PostHogHost)" />
+    <!-- Project capture tokens are public and are distributed with the configured mod. -->
+    <AssemblyMetadata Include="SlayTheDivergence.PostHogProjectToken" Value="$(PostHogProjectToken)" />
   </ItemGroup>
 
   <!-- Local dev: the real game DLLs -->

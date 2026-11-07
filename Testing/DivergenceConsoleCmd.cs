@@ -235,7 +235,7 @@ public class DivergenceConsoleCmd : AbstractConsoleCmd
     }
 
     private static IEnumerable<string> SelfTestKinds =>
-        Perturbations.Keys.Where(k => !DesyncOnly.Contains(k)).Concat(HostDrifts.Keys);
+        Perturbations.Keys.Where(k => !DesyncOnly.Contains(k)).Concat(HostDrifts.Keys).Append("hp-capped");
 
     public override CmdResult Process(Player? issuingPlayer, string[] args)
     {
@@ -364,6 +364,25 @@ public class DivergenceConsoleCmd : AbstractConsoleCmd
 
         foreach (var name in names)
         {
+            if (name.Equals("hp-capped", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    bool passed = CappedHealthTest(run, me);
+                    all &= passed;
+                    sb.AppendLine($"hp-capped: {(passed ? "PASS" : "FAIL")} (delayed capped healing, fresh checkpoint, then damage)");
+                }
+                catch (Unavailable e)
+                {
+                    sb.AppendLine($"hp-capped: SKIP ({e.Message})");
+                }
+                catch (Exception e)
+                {
+                    all = false;
+                    sb.AppendLine($"hp-capped: ERROR {e.GetType().Name}: {e.Message}");
+                }
+                continue;
+            }
             bool hostSide = HostDrifts.TryGetValue(name, out var hostDrift);
             Action<RunState, Player>? perturb = null;
             if (!hostSide && !Perturbations.TryGetValue(name, out perturb))
@@ -480,6 +499,38 @@ public class DivergenceConsoleCmd : AbstractConsoleCmd
 
         sb.Insert(0, $"divergence selftest: {(all ? "ALL PASSED" : "FAILURES")}\n");
         return (all, sb.ToString().TrimEnd());
+    }
+
+    private static bool CappedHealthTest(RunState run, Player me)
+    {
+        var creature = me.Creature;
+        int max = creature.MaxHp;
+        if (max < 4) throw new Unavailable("need at least 4 max HP");
+        int originalHp = creature.CurrentHp;
+        var ids = CardIdLayout.Capture(run);
+        try
+        {
+            creature.SetCurrentHpInternal(max - 3);
+            var host = NetFullCombatState.FromRun(run, null);
+            creature.SetCurrentHpInternal(max - 1);
+            var baseline = NetFullCombatState.FromRun(run, null);
+            // The same heal is capped on each peer; both now have max HP even though their checkpoint HP differed.
+            creature.SetCurrentHpInternal(Math.Min(max, creature.CurrentHp + 3));
+            LastResult = HostStateApplier.Apply(run, host, baseline, 910_000, ids, ids);
+            bool cappedOk = creature.CurrentHp == max;
+            if (!cappedOk) return false;
+
+            var fresh = NetFullCombatState.FromRun(run, null);
+            HostStateApplier.Apply(run, fresh, fresh, 910_001, ids, ids);
+            creature.SetCurrentHpInternal(max - 1);
+            var afterDamage = NetFullCombatState.FromRun(run, null);
+            HostStateApplier.Apply(run, afterDamage, afterDamage, 910_002, ids, ids);
+            return creature.CurrentHp == max - 1;
+        }
+        finally
+        {
+            creature.SetCurrentHpInternal(originalHp);
+        }
     }
 
     /// <summary>A drift whose precondition is missing (an empty draw pile, no free potion slot); reported as SKIP.</summary>

@@ -24,6 +24,7 @@ public static class ChecksumTrackerCtorPatch
         {
             CardIdLayouts.Clear();
             DivergenceStrikes.Clear();
+            Telemetry.ResyncTelemetry.ResetRun();
             __instance.ChecksumGenerated += (data, _, _) => Record(data, runState);
             netService.RegisterMessageHandler(Handler);
             Ui.ResyncHistory.Clear();

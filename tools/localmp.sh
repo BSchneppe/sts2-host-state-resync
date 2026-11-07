@@ -5,9 +5,9 @@
 #   tools/localmp.sh            # host + 1 client
 #   tools/localmp.sh 2          # host + 2 clients
 #
-# Steam must be running. The game refuses to start outside Steam unless it is told its app ID, so each instance gets
-# SteamAppId in its environment and a steam_appid.txt in its working directory. Steam cannot start a second copy of a
-# running game, which is why the instances are started directly instead of through steam://.
+# Steam is disabled explicitly for these tests. This selects ENet instead of Steam lobbies and prevents the
+# test instances from writing to Steam Cloud or the user's Steam profile. Instances are started directly so several
+# can run at once. SteamAppId is still supplied for launcher compatibility.
 #
 # --fastmp runs without a Steam identity (player IDs 1, 1001, 1002, ...), so its saves go to
 # <user data>/default/<id>/, apart from your Steam profiles.
@@ -54,7 +54,7 @@ launch() {
   local name="$1" port="$2"; shift 2
   [[ -n "$port" ]] && printf '{\n  "port": %s\n}' "$port" > "$MCP_CONF"
   echo "$name -> $LOGDIR/$name.log${port:+ (STS2_MCP on :$port)}"
-  (cd "$LOGDIR" && SteamAppId=$APP_ID SteamGameId=$APP_ID exec "$BIN" "$@" >"$LOGDIR/$name.log" 2>&1) &
+  (cd "$LOGDIR" && SteamAppId=$APP_ID SteamGameId=$APP_ID exec "$BIN" --force-steam=off "$@" >"$LOGDIR/$name.log" 2>&1) &
   if [[ -n "$port" ]]; then
     for _ in $(seq 1 90); do
       curl -s -m 2 "http://localhost:$port/api/v1/singleplayer" >/dev/null && return 0

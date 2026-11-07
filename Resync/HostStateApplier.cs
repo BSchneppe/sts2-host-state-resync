@@ -36,7 +36,7 @@ namespace SlayTheDivergence.Resync;
 /// <c>hostState</c> is the host's snapshot at N, and the live objects are "now".
 /// <list type="bullet">
 /// <item>Anything that matched the host at N is left alone: whatever happened to it since is our own.</item>
-/// <item>Counters (HP, block, energy, gold, power amounts): see <see cref="MergeScalar"/>.</item>
+/// <item>Counters (HP, block, energy, gold, power amounts): see <see cref="ScalarMerge.Evaluate"/>.</item>
 /// <item>RNG streams and sync markers: loaded from the host and advanced by the local draws since N.</item>
 /// <item>Collections (piles, potions, relics, power set, orbs): replaced by the host's version only if they have not
 /// changed locally since N, and kept in the host's order. Otherwise the stale snapshot would destroy legitimate local
@@ -58,8 +58,10 @@ public static class HostStateApplier
     /// <param name="hostIds">The host's combat card IDs at the checksum, when its build sent them. Without them piles
     /// are rebuilt by value only, which can leave identical cards holding each other's IDs.</param>
     /// <param name="baseIds">Our own card IDs at the checksum, the base of the three-way merge for the ID counter.</param>
+    /// <param name="checkpointAdvanced">Whether later local checkpoints already exist. HP may have changed and returned
+    /// to its baseline through capped operations, so old health values are deferred even when they look untouched.</param>
     public static ResyncResult Apply(RunState run, NetFullCombatState host, NetFullCombatState? baseState, uint checksumId,
-        CardIdLayout? hostIds = null, CardIdLayout? baseIds = null)
+        CardIdLayout? hostIds = null, CardIdLayout? baseIds = null, bool checkpointAdvanced = false)
     {
         var result = new ResyncResult(checksumId, baseState != null);
         var ids = new IdPlan(hostIds, baseIds, CardIdLayout.Capture(run), CardIdDb.NextId);
@@ -90,7 +92,7 @@ public static class HostStateApplier
             Try(result, $"player {player.NetId}", () => ApplyPlayer(run, player, hp, basePlayer, ids, turnMoved, result));
         }
 
-        Try(result, "creatures", () => ApplyCreatures(run, host, baseState, turnMoved, result));
+        Try(result, "creatures", () => ApplyCreatures(run, host, baseState, turnMoved, checkpointAdvanced, result));
         foreach (var hostPlayer in host.Players)
         {
             if (run.GetPlayer(hostPlayer.playerId) is not { PlayerCombatState: { } combat } orbOwner) continue;
@@ -1038,7 +1040,7 @@ public static class HostStateApplier
 
     // ------------------------------------------------------------- creatures
 
-    private static void ApplyCreatures(RunState run, NetFullCombatState host, NetFullCombatState? baseState, bool turnMoved, ResyncResult result)
+    private static void ApplyCreatures(RunState run, NetFullCombatState host, NetFullCombatState? baseState, bool turnMoved, bool checkpointAdvanced, ResyncResult result)
     {
         var combatState = run.Players[0].Creature.CombatState;
         var local = combatState?.Creatures;
@@ -1072,7 +1074,7 @@ public static class HostStateApplier
         {
             if (toHost[i] < 0) continue;
             NetFullCombatState.CreatureState? b = toBase != null && toBase[i] >= 0 ? baseState!.Creatures[toBase[i]] : null;
-            ApplyCreature(creatures[i], host.Creatures[toHost[i]], b, turnMoved, result);
+            ApplyCreature(creatures[i], host.Creatures[toHost[i]], b, turnMoved, checkpointAdvanced, result);
         }
     }
 
@@ -1163,18 +1165,18 @@ public static class HostStateApplier
         combatState.RemoveCreature(creature);
     }
 
-    private static void ApplyCreature(Creature creature, NetFullCombatState.CreatureState host, NetFullCombatState.CreatureState? b, bool turnMoved, ResyncResult result)
+    private static void ApplyCreature(Creature creature, NetFullCombatState.CreatureState host, NetFullCombatState.CreatureState? b, bool turnMoved, bool checkpointAdvanced, ResyncResult result)
     {
         string who = $"creature {creature.LogName}";
 
         if (SetMaxHp != null)
         {
-            ApplyScalar($"{who} max hp", host.maxHp, b?.maxHp, creature.MaxHp, 1, false, v => SetMaxHp(creature, v), result);
+            ApplyScalar($"{who} max hp", host.maxHp, b?.maxHp, creature.MaxHp, 1, turnMoved || checkpointAdvanced, v => SetMaxHp(creature, v), result, allowLocalDelta: false);
         }
         if (SetCurrentHp != null)
         {
-            ApplyScalar($"{who} hp", host.currentHp, b?.currentHp, creature.CurrentHp, 0, false, v => SetCurrentHp(creature, v), result,
-                max: Math.Max(1, creature.MaxHp));
+            ApplyScalar($"{who} hp", host.currentHp, b?.currentHp, creature.CurrentHp, 0, turnMoved || checkpointAdvanced, v => SetCurrentHp(creature, v), result,
+                max: Math.Max(1, creature.MaxHp), allowLocalDelta: false);
         }
         if (SetBlock != null)
         {
@@ -1206,12 +1208,12 @@ public static class HostStateApplier
                 seen[hp.id] = nth + 1;
                 var basePowers = b?.powers.Where(bp => bp.id == hp.id).ToList();
                 int? baseAmount = b == null ? null : nth < basePowers!.Count ? basePowers[nth].amount : null;
-                var outcome = MergeScalar(hp.amount, baseAmount, power.Amount, turnMoved, out int target);
-                if (outcome == Merged.Defer)
+                var outcome = ScalarMerge.Evaluate(hp.amount, baseAmount, power.Amount, turnMoved, out int target);
+                if (outcome == ScalarMergeOutcome.Defer)
                 {
                     result.Skip($"{who} power {power.Id}", DeferReason);
                 }
-                else if (outcome == Merged.Write && target != power.Amount)
+                else if (outcome == ScalarMergeOutcome.Write && target != power.Amount)
                 {
                     changes.Add($"{power.Id} {power.Amount} -> {target}");
                     power.SetAmount(target, silent: true);
@@ -1277,58 +1279,22 @@ public static class HostStateApplier
 
     // --------------------------------------------------------------- helpers
 
-    private enum Merged { Keep, Write, Defer }
-
     private const string DeferReason =
         "the turn moved on since the checkpoint and turn setup may have reset it; left for the next checkpoint";
 
-    /// <summary>
-    /// Three-way merge of one counter: <paramref name="host"/> and <paramref name="b"/> are the host's and our own value
-    /// at the checkpoint, <paramref name="now"/> is ours now.
-    /// </summary>
-    /// <remarks>
-    /// In step at the checkpoint: whatever happened since is our own, legitimately (<see cref="Merged.Keep"/>).
-    /// <paramref name="mayHaveReset"/> (the turn moved on and turn setup assigns this field outright: energy refilled
-    /// to its maximum, block cleared) means neither the value nor its change since the checkpoint can be trusted, even
-    /// when it looks untouched, since a reset can land on the old value: leave it to the next checkpoint unless it
-    /// already equals the host's. Otherwise: untouched since the checkpoint, take the host's value; changed, re-apply
-    /// our change on top of the host's, <c>host + (now - base)</c>.
-    /// </remarks>
-    private static Merged MergeScalar(int host, int? b, int now, bool mayHaveReset, out int target)
-    {
-        target = now;
-        if (b == null)
-        {
-            target = host;
-            return target == now ? Merged.Keep : Merged.Write;
-        }
-        if (b.Value == host)
-        {
-            return Merged.Keep;
-        }
-        if (mayHaveReset)
-        {
-            return now == host ? Merged.Keep : Merged.Defer;
-        }
-        if (now == b.Value)
-        {
-            target = host;
-            return Merged.Write;
-        }
-        target = host + (now - b.Value);
-        return target == now ? Merged.Keep : Merged.Write;
-    }
+    private const string HealthDeferReason =
+        "health changed or a later checkpoint was generated; capped healing/damage cannot be merged from an old snapshot";
 
-    /// <summary><see cref="MergeScalar"/> for one field, clamped, written through <paramref name="set"/> and reported.</summary>
+    /// <summary><see cref="ScalarMerge.Evaluate"/> for one field, clamped, written through <paramref name="set"/> and reported.</summary>
     private static void ApplyScalar(string what, int host, int? b, int now, int min, bool mayHaveReset, Action<int> set,
-        ResyncResult result, int max = int.MaxValue)
+        ResyncResult result, int max = int.MaxValue, bool allowLocalDelta = true)
     {
-        switch (MergeScalar(host, b, now, mayHaveReset, out int target))
+        switch (ScalarMerge.Evaluate(host, b, now, mayHaveReset, out int target, allowLocalDelta))
         {
-            case Merged.Keep:
+            case ScalarMergeOutcome.Keep:
                 return;
-            case Merged.Defer:
-                result.Skip(what, DeferReason);
+            case ScalarMergeOutcome.Defer:
+                result.Skip(what, allowLocalDelta ? DeferReason : HealthDeferReason);
                 return;
         }
         target = Math.Clamp(target, min, max);

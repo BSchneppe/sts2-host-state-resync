@@ -20,6 +20,10 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
+      - name: Recovery regression tests
+        run: dotnet run --project tools/ResyncTests -c Release
+      - name: Optional telemetry contract tests
+        run: dotnet run --project tools/TelemetryTests -c Release
       - name: Restore dependencies
         run: dotnet restore -p:RefAssembliesVersion=${{ matrix.ref-assemblies }}
       - name: Build (Release)
